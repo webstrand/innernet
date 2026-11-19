@@ -146,6 +146,8 @@ extra-addresses = ["10.60.64.17"]                 # addresses that the client as
 
 `delegation` must list the primary IP, which the server requires within what the client announces.
 
+`innernet show` lists, as the `delegation` of each peer, what the peer announces. The server reports the subnets that it delegates to a peer only to that peer and to admin clients, and `innernet show` lists them, as `assigned`, for each peer that announces otherwise.
+
 ### DNS
 
 Each node can run a DNS server that resolves the names of the enabled peers, such as `<peer>.<interface>.wg`. The DNS server is authoritative for the zone of these names, `<interface>.wg`, or the suffix that `--host-suffix` gives, which can't be empty: a name in the zone that no enabled peer has, such as that of a disabled peer, doesn't exist (NXDOMAIN), and a name outside the zone is refused. innernet writes no hosts file, so the names of the peers resolve only through a DNS server. A `[dns]` table in the config enables the DNS server, in `/etc/innernet/<interface>.conf` on a client running `innernet up --daemon`, and in `/etc/innernet-server/<interface>.conf` on the server:

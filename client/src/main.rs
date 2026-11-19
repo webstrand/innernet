@@ -41,8 +41,9 @@ mod util;
 struct PeerState<'a> {
     /// The peer as it takes effect.
     peer: &'a PeerContents,
-    /// The peer as the coordination server reports it, with the ranges that it assigns this
-    /// client as the delegations of this client.
+    /// The peer as the coordination server reports it, with the ranges that the server assigns it
+    /// as its delegations: those of this client, and, if this client is an admin, those of every
+    /// peer; none for another peer otherwise.
     assigned: &'a PeerContents,
     /// Whether the peer has announced.
     announces: bool,
@@ -796,10 +797,17 @@ fn print_tree(
         .iter()
         .for_each(|child| print_tree(child, peers, level + 1, verbose, interface_config));
 
-    for peer in peers
-        .iter()
-        .filter(|p| p.assigned.cidr(cidr.all()) == Some(&**cidr))
-    {
+    // A peer lies in the CIDR of the ranges that the server assigns it, or, where the server
+    // reports none, of what it claims.
+    let cidr_of = |p: &PeerState<'_>| {
+        let placed = if p.assigned.delegations.is_empty() {
+            p.peer
+        } else {
+            p.assigned
+        };
+        placed.cidr(cidr.all())
+    };
+    for peer in peers.iter().filter(|p| cidr_of(p) == Some(&**cidr)) {
         let endpoint_has_local_override = interface_config
             .endpoint_override_for_peer(peer.peer)
             .is_some();
@@ -890,8 +898,17 @@ fn print_peer(
             "delegation".bold(),
             peer.display_delegations()
         );
-        // A peer that announces states what it accepts traffic for, and its primary IP; this
-        // client also sees the ranges that the server assigns it.
+        // The server reports the ranges that it assigns this client, and, to an admin client,
+        // those of every peer; they are shown where the peer claims otherwise.
+        if !assigned.delegations.is_empty() && assigned.delegations != peer.delegations {
+            println_pad!(
+                pad,
+                "  {}: {}",
+                "assigned".bold(),
+                assigned.display_delegations()
+            );
+        }
+        // A peer that announces states what it accepts traffic for, and its primary IP.
         if *announces {
             let allowed_ips = peer.allowed_ips.as_deref().unwrap_or(&peer.delegations);
             let allowed_ips: Vec<String> = allowed_ips.iter().map(Prefix::to_string).collect();
@@ -906,14 +923,6 @@ fn print_peer(
                 }
             );
             println_pad!(pad, "  {}: {}", "primary ip".bold(), peer.display_address());
-            if info.is_none() && assigned.delegations != peer.delegations {
-                println_pad!(
-                    pad,
-                    "  {}: {}",
-                    "assigned".bold(),
-                    assigned.display_delegations()
-                );
-            }
             if let Some(nameserver) = &peer.nameserver {
                 println_pad!(
                     pad,

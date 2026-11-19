@@ -75,8 +75,10 @@ mod handlers {
     /// observes the peer of the session, which that peer may state in its announcements. For a peer
     /// that has never announced, the server makes an unsigned announcement of what it records of
     /// the peer, as [`Announcement::synthetic`] makes it, so that every peer comes with one. The
-    /// ranges that the server assigns a peer are its own business: the peer of the session gets its
-    /// own, so that its client can choose its claims among them, and no other peer's. A plain-HTTP
+    /// ranges that the server assigns a peer are the business of the peer and of the admins: the
+    /// peer of the session gets its own, so that its client can choose its claims among them, and
+    /// an admin peer gets those of every peer that it sees, so that its client can tell them from
+    /// what each peer claims; any other peer gets no other peer's. A plain-HTTP
     /// session gets them with the IDs that [`DatabasePeer::plain_http_ids`] and
     /// [`DatabaseCidr::id_of`] number them by, as clients that predate TLS use them, each peer with
     /// the ID of its CIDR and each CIDR with that of its parent, each peer as its announcement
@@ -110,7 +112,9 @@ mod handlers {
                                     ),
                                 }
                             }
-                            if peer.public_key != selected_peer.public_key {
+                            if peer.public_key != selected_peer.public_key
+                                && !selected_peer.is_admin
+                            {
                                 peer.delegations = vec![];
                             }
                             peer
@@ -1036,6 +1040,53 @@ mod tests {
             .unwrap();
         assert_eq!(own.delegations, [Prefix::host(developer1_ip())]);
         assert!(!own.announcement.as_ref().unwrap().is_signed());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_admins_see_the_ranges_of_every_peer() -> Result<(), Error> {
+        // An admin peer gets the ranges that the server assigns every peer that it sees, beyond
+        // what the peer claims; any other peer gets none of them.
+        let server = test::Server::new()?;
+        let wider = if cfg!(feature = "v6-test") {
+            "fd00:1337::2:0:1:0/112"
+        } else {
+            "10.80.64.16/28"
+        };
+        server.delegate(test::DEVELOPER1_PEER_ID, wider);
+        DatabaseAssociation::create(
+            &server.db().lock(),
+            test::ADMIN_CIDR.parse()?,
+            test::DEVELOPER_CIDR.parse()?,
+        )?;
+        let public_key = server.keypair(test::DEVELOPER1_PEER_ID).public.to_base64();
+        let res = server
+            .request(test::ADMIN_PEER_IP, "GET", "/user/state")
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let State { peers, .. } = test::cbor_body(res).await?;
+        let seen = peers
+            .iter()
+            .find(|peer| peer.public_key == public_key)
+            .unwrap();
+        assert_eq!(
+            seen.delegations,
+            [Prefix::host(developer1_ip()), wider.parse()?]
+        );
+        assert_eq!(
+            seen.announcement
+                .as_ref()
+                .unwrap()
+                .decode()?
+                .claims
+                .delegation,
+            [Prefix::host(developer1_ip())]
+        );
+
+        assert!(seen_by_developer2(&server, &public_key)
+            .await
+            .delegations
+            .is_empty());
         Ok(())
     }
 
