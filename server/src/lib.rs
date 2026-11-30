@@ -554,6 +554,7 @@ mod tests {
             ),
             listen_port: Some(54321),
             quic_port: Some(54322),
+            peer_name: None,
             auto_external_endpoint: false,
         })
     }

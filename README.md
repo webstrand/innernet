@@ -23,7 +23,7 @@ Every `innernet` network needs a coordination server to manage peers and provide
 sudo innernet-server new
 ```
 
-The init wizard will ask you questions about your network and give you some reasonable defaults. It's good to familiarize yourself with [network CIDRs](https://en.wikipedia.org/wiki/Classless_Inter-Domain_Routing) as a lot of innernet's access control is based upon them. As an example, let's say the root CIDR for this network is `10.60.0.0/16`. Server initialization creates a special "infra" CIDR which contains the `innernet` server itself and is reachable from all CIDRs on the network.
+The init wizard will ask you questions about your network and give you some reasonable defaults. It's good to familiarize yourself with [network CIDRs](https://en.wikipedia.org/wiki/Classless_Inter-Domain_Routing) as a lot of innernet's access control is based upon them. As an example, let's say the root CIDR for this network is `10.60.0.0/16`. Server initialization creates a special "infra" CIDR which contains the `innernet` server itself and is reachable from all CIDRs on the network. The server's own peer is named `innernet-server` unless the operator gives another name, at the prompt or with `--peer-name`.
 
 The server must run before it can change the network: every admin subcommand of `innernet-server`, such as `add-cidr` and `add-peer`, goes through the API of the running server, as the admin subcommands of `innernet` do. Run it with `innernet-server serve <interface>`, or on Linux via `systemctl`, with `systemctl enable --now innernet-server@<interface>`. On a home network, port forwarding to the `Listen Port` given at creation lets peers reach the server.
 

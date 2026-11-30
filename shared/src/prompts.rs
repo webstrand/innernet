@@ -438,10 +438,7 @@ pub fn rename_peer<'a>(
     peers: &'a [PeerContents],
     args: &RenamePeerOpts,
 ) -> Result<Option<(PeerContents, &'a PeerContents)>, Error> {
-    let eligible_peers = peers
-        .iter()
-        .filter(|p| p.name.as_deref() != Some("innernet-server"))
-        .collect::<Vec<_>>();
+    let eligible_peers = peers.iter().collect::<Vec<_>>();
     let old_peer = if let Some(name) = &args.name {
         eligible_peers
             .into_iter()

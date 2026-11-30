@@ -11,7 +11,7 @@ use indoc::printdoc;
 use innernet_node::Store;
 use innernet_publicip::Preference;
 use innernet_shared::{
-    interface_config::InterfaceInfo, prompts, Endpoint, IpNetExt, PeerContents, Prefix,
+    interface_config::InterfaceInfo, prompts, Endpoint, Hostname, IpNetExt, PeerContents, Prefix,
     PERSISTENT_KEEPALIVE_INTERVAL_SECS,
 };
 use ipnet::IpNet;
@@ -62,20 +62,27 @@ pub struct InitializeOpts {
     /// which an interactive run offers to change)
     #[clap(long)]
     pub quic_port: Option<u16>,
+
+    /// Name of the server's own peer (default: innernet-server, which an interactive run offers
+    /// to change)
+    #[clap(long)]
+    pub peer_name: Option<Hostname>,
 }
+
+/// The name of the server's peer when the operator gives none, and of the infra CIDR.
+const SERVER_NAME: &str = "innernet-server";
 
 struct DbInitData {
     network_name: String,
     network_cidr: IpNet,
     server_cidr: IpNet,
+    peer_name: Hostname,
     our_ip: IpAddr,
     public_key_base64: String,
     endpoint: Endpoint,
 }
 
 fn populate_database(store: &Store, db_init_data: DbInitData) -> Result<(), Error> {
-    const SERVER_NAME: &str = "innernet-server";
-
     DatabaseCidr::create(
         store,
         db_init_data.network_name.clone(),
@@ -95,7 +102,7 @@ fn populate_database(store: &Store, db_init_data: DbInitData) -> Result<(), Erro
     DatabasePeer::create(
         store,
         PeerContents {
-            name: Some(SERVER_NAME.parse().map_err(|e: &str| anyhow!(e))?),
+            name: Some(db_init_data.peer_name),
             delegations: vec![Prefix::host(db_init_data.our_ip)],
             public_key: db_init_data.public_key_base64,
             endpoint: Some(db_init_data.endpoint),
@@ -213,6 +220,24 @@ pub fn init_wizard(conf: &ServerConfig, opts: InitializeOpts) -> Result<(), Erro
 
     log::info!("QUIC port: {}", quic_port);
 
+    // As with the QUIC port, the default name is taken as it is when no operator is at a
+    // terminal to change it.
+    let peer_name: Hostname = match opts.peer_name {
+        Some(peer_name) => peer_name,
+        None => {
+            let default: Hostname = SERVER_NAME.parse().map_err(|e: &str| anyhow!(e))?;
+            if std::io::stdin().is_terminal() {
+                Input::with_theme(&theme)
+                    .with_prompt("Server peer name")
+                    .default(default)
+                    .interact()
+                    .map_err(|_| anyhow!("failed to get server peer name."))?
+            } else {
+                default
+            }
+        },
+    };
+
     let endpoint: Endpoint = if let Some(endpoint) = opts.external_endpoint {
         endpoint
     } else if opts.auto_external_endpoint {
@@ -249,6 +274,7 @@ pub fn init_wizard(conf: &ServerConfig, opts: InitializeOpts) -> Result<(), Erro
         network_name: name.to_string(),
         network_cidr: root_cidr,
         server_cidr: IpNet::new(our_ip, root_cidr.max_prefix_len())?,
+        peer_name: peer_name.clone(),
         our_ip,
         public_key_base64: our_keypair.public.to_base64(),
         endpoint,
@@ -285,7 +311,7 @@ pub fn init_wizard(conf: &ServerConfig, opts: InitializeOpts) -> Result<(), Erro
 
             Network {interface} has been {created}, but it's not started yet!
 
-            Your new network starts with only one peer: this innernet server. Next,
+            Your new network starts with only one peer: this innernet server, {peer_name}. Next,
             you'll want to create additional CIDRs and peers using the commands:
 
                 {wg_manage_server} {add_cidr} {interface}, and
@@ -300,6 +326,7 @@ pub fn init_wizard(conf: &ServerConfig, opts: InitializeOpts) -> Result<(), Erro
 
     ",
         star = "[*]".dimmed(),
+        peer_name = peer_name.to_string().yellow(),
         interface = name.to_string().yellow(),
         created = "created".green(),
         wg_manage_server = "innernet-server".yellow(),
