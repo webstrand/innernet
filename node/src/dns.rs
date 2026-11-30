@@ -41,6 +41,14 @@
 //! [`MAX_IN_FLIGHT`] queries at a time and refuses the rest, and gives each exchange with a
 //! nameserver [`UPSTREAM_DEADLINE`] in all and each TCP connection of a client
 //! [`CLIENT_DEADLINE`] in all, however slowly either side sends.
+//!
+//! For the names that it forwards, the DNS server is the resolver of the stub resolvers that
+//! query it, which expect it to answer, so it behaves as a forwarding resolver does. Over UDP, it
+//! sends a query that the nameserver hasn't answered again, [`FIRST_RESEND`] after the first copy
+//! and at doubling intervals after that, and answers with a server failure only once the deadline
+//! passes. A query that clients send again while its exchange is in flight, under the same ID or
+//! another, as a stub resolver retries, joins that exchange, whose response reaches every client
+//! under the ID that it asked with.
 
 use crate::snapshot::Snapshot;
 use hickory_proto::{
@@ -54,13 +62,13 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::{
-    collections::BTreeMap,
+    collections::{hash_map::Entry, BTreeMap, HashMap},
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, PoisonError, RwLock,
+        Arc, Mutex, PoisonError, RwLock,
     },
     time::Duration,
 };
@@ -72,8 +80,13 @@ use tokio::{
 };
 use wireguard_control::InterfaceName;
 
-/// How long an exchange with a peer's nameserver may take in all.
-pub const UPSTREAM_DEADLINE: Duration = Duration::from_secs(5);
+/// How long an exchange with a peer's nameserver may take in all, after which the client gets a
+/// server failure.
+pub const UPSTREAM_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long the DNS server waits for a nameserver to answer over UDP before it sends the query
+/// again, a wait that doubles with every copy.
+pub const FIRST_RESEND: Duration = Duration::from_secs(1);
 
 /// How long a client's TCP connection may stay open in all.
 pub const CLIENT_DEADLINE: Duration = Duration::from_secs(30);
@@ -500,11 +513,9 @@ fn reverse_response<'a>(names: &'a Names, message: &Message, query: &[u8]) -> Op
             ));
         }
     }
-    Some(Reverse::Answer(
-        response
-            .to_vec()
-            .unwrap_or_else(|_| error_response(query, ResponseCode::ServFail)),
-    ))
+    Some(Reverse::Answer(response.to_vec().unwrap_or_else(|_| {
+        error_response(query, ResponseCode::ServFail)
+    })))
 }
 
 /// Restores the names of a nameserver's `response` to what the client asked about: the queried
@@ -738,6 +749,12 @@ async fn by<T>(deadline: Instant, operation: impl Future<Output = io::Result<T>>
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the deadline passed"))?
 }
 
+/// Exchanges `query` with `nameserver` over UDP by `deadline`, sending it again from the same
+/// socket, [`FIRST_RESEND`] after the first copy and at doubling intervals after that, so that the
+/// answer to any copy is the response.
+///
+/// The socket isn't connected: an ICMP error, such as that of a nameserver that isn't listening
+/// yet, is no answer, and only a datagram from the nameserver's address is taken for one.
 async fn exchange_udp(
     nameserver: SocketAddr,
     query: Vec<u8>,
@@ -748,15 +765,26 @@ async fn exchange_udp(
         SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
     };
     let socket = UdpSocket::bind(bind).await?;
-    socket.connect(nameserver).await?;
-    socket.send(&query).await?;
+    by(deadline, socket.send_to(&query, nameserver)).await?;
+    let mut wait = FIRST_RESEND;
+    let mut resend = Instant::now() + wait;
     let mut buffer = vec![0; MAX_MESSAGE_SIZE];
     loop {
-        let read = by(deadline, socket.recv(&mut buffer)).await?;
-        // A response to another query, such as a late one, is skipped.
-        if read >= 2 && query.len() >= 2 && buffer[..2] == query[..2] {
-            buffer.truncate(read);
-            return Ok(buffer);
+        tokio::select! {
+            received = by(deadline, socket.recv_from(&mut buffer)) => {
+                let (read, from) = received?;
+                // A datagram from elsewhere, or a response to another query, is skipped.
+                if from == nameserver && read >= 2 && query.len() >= 2 && buffer[..2] == query[..2]
+                {
+                    buffer.truncate(read);
+                    return Ok(buffer);
+                }
+            },
+            () = tokio::time::sleep_until(resend) => {
+                by(deadline, socket.send_to(&query, nameserver)).await?;
+                wait *= 2;
+                resend += wait;
+            },
         }
     }
 }
@@ -928,7 +956,36 @@ impl Drop for Server {
     }
 }
 
+/// The clients that wait for the response to each query in flight over UDP, each with the ID that
+/// it asked with, by the query with its ID cleared.
+type Waiting = Arc<Mutex<HashMap<Vec<u8>, Vec<(SocketAddr, [u8; 2])>>>>;
+
+/// The clients that wait for a query in flight, whose entry is removed when dropped, so that a
+/// query whose task failed doesn't wait forever.
+struct Waiters {
+    waiting: Waiting,
+    key: Vec<u8>,
+}
+
+impl Waiters {
+    /// Removes the entry, and returns the clients that waited for it.
+    fn take(&self) -> Vec<(SocketAddr, [u8; 2])> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Waiters {
+    fn drop(&mut self) {
+        self.take();
+    }
+}
+
 async fn serve_udp(udp: Arc<UdpSocket>, names: Arc<RwLock<Names>>, in_flight: Arc<AtomicUsize>) {
+    let waiting = Waiting::default();
     let mut buffer = vec![0; MAX_MESSAGE_SIZE];
     loop {
         let (read, client) = match udp.recv_from(&mut buffer).await {
@@ -938,18 +995,47 @@ async fn serve_udp(udp: Arc<UdpSocket>, names: Arc<RwLock<Names>>, in_flight: Ar
                 continue;
             },
         };
+        // A datagram too short to hold an ID can't be answered.
+        let Some(id) = buffer[..read].first_chunk::<2>().copied() else {
+            continue;
+        };
         let query = buffer[..read].to_vec();
-        let Some(slot) = Slot::take(&in_flight) else {
+        let mut key = query.clone();
+        key[..2].fill(0);
+        // A query in flight is joined; any other takes a slot, or is refused beyond the limit.
+        let slot = {
+            let mut waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            match waiting.entry(key.clone()) {
+                Entry::Occupied(mut clients) => {
+                    if !clients.get().contains(&(client, id)) {
+                        clients.get_mut().push((client, id));
+                    }
+                    continue;
+                },
+                Entry::Vacant(entry) => Slot::take(&in_flight).inspect(|_| {
+                    entry.insert(vec![(client, id)]);
+                }),
+            }
+        };
+        let Some(slot) = slot else {
             let _ = udp
                 .send_to(&error_response(&query, ResponseCode::Refused), client)
                 .await;
             continue;
         };
+        let waiters = Waiters {
+            waiting: waiting.clone(),
+            key,
+        };
         let (socket, names) = (udp.clone(), names.clone());
         tokio::spawn(async move {
             let _slot = slot;
-            let response = answer(&names, &query, exchange_udp, encode_udp).await;
-            if !response.is_empty() {
+            let mut response = answer(&names, &query, exchange_udp, encode_udp).await;
+            if response.len() < 2 {
+                return;
+            }
+            for (client, id) in waiters.take() {
+                response[..2].copy_from_slice(&id);
                 let _ = socket.send_to(&response, client).await;
             }
         });
@@ -1396,7 +1482,9 @@ mod tests {
         let forwarded = ptr("34.1.66.10.IN-ADDR.arpa.").unwrap();
         assert!(forwarded.reverse);
         assert_eq!(forwarded.forward, forward());
-        assert!(forwarded.forwarded_name.eq_case(&name("34.1.66.10.IN-ADDR.arpa.")));
+        assert!(forwarded
+            .forwarded_name
+            .eq_case(&name("34.1.66.10.IN-ADDR.arpa.")));
         let message = Message::from_vec(&forwarded.query).unwrap();
         assert!(message.queries[0]
             .name()
@@ -1875,6 +1963,90 @@ mod tests {
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
         trickler.join().unwrap();
+    }
+
+    /// A response to `query` with one A record under the queried name.
+    fn a_response(query: &[u8]) -> Vec<u8> {
+        let mut response = Message::from_vec(query).unwrap();
+        response.metadata.message_type = MessageType::Response;
+        let qname = response.queries[0].name().clone();
+        response.add_answer(Record::from_rdata(
+            qname,
+            60,
+            RData::A(A::new(10, 66, 1, 34)),
+        ));
+        response.to_vec().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_udp_resends() {
+        // A nameserver that misses the first copy of a query, as one resuming from swap might,
+        // answers the next, which comes from the same socket after FIRST_RESEND.
+        let nameserver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = nameserver.local_addr().unwrap();
+        let answering = std::thread::spawn(move || {
+            let mut buffer = [0; 512];
+            let (_, first) = nameserver.recv_from(&mut buffer).unwrap();
+            let (read, second) = nameserver.recv_from(&mut buffer).unwrap();
+            assert_eq!(first, second);
+            nameserver
+                .send_to(&a_response(&buffer[..read]), second)
+                .unwrap();
+        });
+        let started = Instant::now();
+        let deadline = started + UPSTREAM_DEADLINE;
+        let response = exchange_udp(address, query("x."), deadline).await.unwrap();
+        assert!(started.elapsed() >= FIRST_RESEND);
+        assert_eq!(Message::from_vec(&response).unwrap().answers.len(), 1);
+        answering.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_udp_retries_join() {
+        // A nameserver that answers a single query, after a while.
+        let nameserver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let nameserver_addr = nameserver.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 512];
+            let (read, client) = nameserver.recv_from(&mut buffer).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            nameserver
+                .send_to(&a_response(&buffer[..read]), client)
+                .unwrap();
+        });
+        let server = Server::spawn(
+            "127.0.0.1:0".parse().unwrap(),
+            Names {
+                zone: name("e2e.wg."),
+                forwards: vec![Forward {
+                    nameserver: nameserver_addr,
+                    ..forward()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // A stub resolver that retries under another ID gets the one response under each.
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_read_timeout(Some(UPSTREAM_DEADLINE)).unwrap();
+        let first = query("www.b.e2e.wg.");
+        let mut retry = first.clone();
+        retry[..2].copy_from_slice(&7u16.to_be_bytes());
+        client.send_to(&first, server.listen).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        client.send_to(&retry, server.listen).unwrap();
+        let mut ids = vec![];
+        for _ in 0..2 {
+            let mut buffer = [0; 512];
+            let read = client.recv(&mut buffer).unwrap();
+            let response = Message::from_vec(&buffer[..read]).unwrap();
+            assert_eq!(response.answers[0].data, RData::A(A::new(10, 66, 1, 34)));
+            ids.push(response.metadata.id);
+        }
+        ids.sort();
+        assert_eq!(ids, [7, 4242]);
+        server.stop().await;
     }
 
     /// Exchanges `query` for a response over a TCP connection of a client, framed by length.
