@@ -1,0 +1,3 @@
+[submodule "tools/tooling"]
+	path = tools/tooling
+	url = git@github.com:webstrand/tooling.git
